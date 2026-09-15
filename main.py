@@ -17,6 +17,8 @@ DETECT_EVERY_N_FRAMES = 3       # roda detecção a cada N frames (economiza CPU
 TARGET_FPS = 20.0               # fps "alvo" do vídeo gravado (velocidade real de reprodução)
 MAX_DUPLICATED_FRAMES = 5       # limite de frames repetidos em caso de travamento pontual
 RESIZE_WIDTH = 640              # largura usada só na inferência (None = sem redimensionar)
+MAX_RECONNECT_ATTEMPTS = 30     # nº de tentativas antes de desistir de vez
+RECONNECT_DELAY_SECONDS = 10    # intervalo entre tentativas de reconexão
 
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
@@ -29,6 +31,30 @@ def resize_for_inference(frame):
         return frame
     scale = RESIZE_WIDTH / w
     return cv2.resize(frame, (RESIZE_WIDTH, int(h * scale)))
+
+
+def reconnect_camera(camera_id, max_attempts=MAX_RECONNECT_ATTEMPTS, delay=RECONNECT_DELAY_SECONDS):
+    """Tenta reabrir a câmera algumas vezes, com um intervalo entre tentativas.
+    Situações comuns que causam essa falha: tela travada (Win+L), PC em
+    suspensão, ou o cabo USB da câmera sendo desconectado momentaneamente.
+    Retorna a nova câmera aberta em caso de sucesso, ou None se esgotar
+    todas as tentativas."""
+    for tentativa in range(1, max_attempts + 1):
+        logger.warning(
+            f"Tentando reconectar a câmera ({tentativa}/{max_attempts})..."
+        )
+        time.sleep(delay)
+
+        camera = cv2.VideoCapture(camera_id)
+        if camera.isOpened():
+            success, _ = camera.read()
+            if success:
+                logger.info(f"Câmera reconectada na tentativa {tentativa}.")
+                return camera
+        camera.release()
+
+    logger.error("Não foi possível reconectar a câmera. Encerrando.")
+    return None
 
 
 def warm_up_model(model, camera):
@@ -72,8 +98,29 @@ def main():
         while True:
             success, frame = camera.read()
             if not success:
-                logger.info("Falha ao capturar frame da webcam.")
-                break
+                logger.warning("Falha ao capturar frame da webcam.")
+
+                # Se havia uma gravação em andamento, encerra o arquivo
+                # corretamente antes de tentar reconectar, para não deixar
+                # um .mp4 corrompido/incompleto.
+                if video_writer is not None:
+                    video_writer.release()
+                    video_writer = None
+                    recording = False
+                    person_last_seen = None
+                    logger.info("Evento encerrado (câmera desconectada).")
+
+                camera.release()
+                camera = reconnect_camera(CAMERA_ID)
+
+                if camera is None:
+                    break
+
+                # Reaquece o modelo com a câmera nova antes de continuar,
+                # já que a primeira inferência após reconectar também pode
+                # sofrer um pequeno atraso de inicialização.
+                warm_up_model(model, camera)
+                continue
 
             frame_count += 1
 
